@@ -21,6 +21,7 @@ import {
   defineMiddleware,
 } from '../../src/runtime/handler/index.ts';
 import type { CloudContext } from '../../src/runtime/handler/index.ts';
+import { convertReturnValue } from '../../src/runtime/handler/response.ts';
 import { createClientAssetTags, createManifestLoader } from '../../src/runtime/routing/assets.ts';
 import type { ClientManifest, ManifestLoader } from '../../src/runtime/routing/assets.ts';
 import { createErrorRenderer } from '../../src/runtime/routing/errors.ts';
@@ -444,6 +445,38 @@ describe('typed HTTP execution', () => {
       );
       expect(response.headers.get('content-type')).toBe('application/json');
       await expect(response.json()).resolves.toEqual({ ok: true });
+    });
+
+    describe('waits as often as calling the handler does', () => {
+      const wait: MiddlewareHandler = async (_c, next) => {
+        await next();
+      };
+      const pass: MiddlewareHandler = (_c, next) => next();
+      const drop = ((_c: CloudContext, next: () => Promise<void>) => {
+        void next();
+      }) as never;
+      const validated = defineHandler.withValidator({})((c) => c.json({ ok: true })) as never;
+      it.each([
+        ['nested middleware', defineHandler(wait, drop, defineHandler(drop, validated) as never)],
+        [
+          'a page action',
+          defineHandler(wait, drop, definePageAction(validated, { reload: false }) as never),
+        ],
+        [
+          'a validated handler',
+          defineHandler(
+            wait,
+            defineHandler(drop, defineHandler(pass, validated) as never) as never,
+          ),
+        ],
+      ])('%s', async (_name, handler) => {
+        const app = new Hono();
+        app.get('/', async (c) => convertReturnValue(await handler(c as unknown as CloudContext)));
+        const called = await app.request('/');
+        const routed = await answer(handler);
+        expect(await routed.text()).toBe(await called.text());
+        expect([...routed.headers]).toEqual([...called.headers]);
+      });
     });
 
     it('runs each level once per next() call, in order', async () => {
