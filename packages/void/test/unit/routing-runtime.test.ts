@@ -3246,4 +3246,74 @@ describe('page loaders and actions composed with defineHandler middleware', () =
     lateApp.onError(() => new Response('failed', { status: 500 }));
     expect((await post(lateApp, {})).status).toBe(500);
   });
+
+  describe('a handler with middleware that is called as a function', () => {
+    // It leaves its response on `c`, and Hono keeps that one instead of the caller's.
+    const getUser = defineHandler(passThrough, () => ({ name: 'Ada' }));
+    const userName = async (c: Context) => {
+      const response = (await getUser(c as CloudContext)) as Response;
+      return (await response.json<{ name: string }>()).name;
+    };
+    const readUser: MiddlewareHandler = async (c, next) => {
+      await userName(c);
+      await next();
+    };
+
+    it.each<[string, Record<string, unknown>, MiddlewareHandler | undefined, unknown]>([
+      [
+        'a loader returns its result',
+        { loader: (c: CloudContext) => getUser(c) },
+        undefined,
+        { name: 'Ada' },
+      ],
+      [
+        'a loader reads its result',
+        { loader: async (c: Context) => ({ user: await userName(c) }) },
+        undefined,
+        { user: 'Ada' },
+      ],
+      ['middleware reads its result before a page without a loader', {}, readUser, {}],
+    ])('renders the page when %s', async (_name, mod, middleware, props) => {
+      const app = createPageApp(mod, middleware);
+      const html = await get(app, {});
+      expect(html.status).toBe(200);
+      expect(await html.text()).toContain(JSON.stringify({ props, errors: null }));
+      const json = await get(app);
+      expect(json.status).toBe(200);
+      expect(decodePageData<PageJson>(await json.json()).props).toEqual(props);
+    });
+
+    it('renders the page again after an action that reads its result', async () => {
+      const app = createPageApp({
+        loader: () => ({ saved: true }),
+        actions: {
+          create: async (c: Context) => {
+            await userName(c);
+          },
+        },
+      });
+      const response = await post(app, {});
+      expect(response.status).toBe(200);
+      expect(decodePageData<PageJson>(await response.json()).props).toEqual({ saved: true });
+    });
+
+    it('answers with what a route returns after it reads its result', async () => {
+      const app = new Hono();
+      app.use(createRoutingRuntime(app, { nodeTarget: true }).contextMiddleware);
+      const load = async () => ({ GET: async (c: Context) => ({ user: await userName(c) }) });
+      app.get('/api/user', createHttpRouteHandler(load, 'GET'));
+      const response = await app.request('/api/user');
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ user: 'Ada' });
+    });
+
+    it('still sends its response when the caller did not read it', async () => {
+      const loader = async (c: CloudContext) => {
+        await getUser(c);
+        return { own: true };
+      };
+      const response = await get(createPageApp({ loader }), {});
+      expect(await response.json()).toEqual({ name: 'Ada' });
+    });
+  });
 });
