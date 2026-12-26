@@ -446,6 +446,55 @@ describe('typed HTTP execution', () => {
       await expect(response.json()).resolves.toEqual({ ok: true });
     });
 
+    it('runs each level once per next() call, in order', async () => {
+      const calls: Array<string> = [];
+      const trace =
+        (name: string, times = 1): MiddlewareHandler =>
+        async (_c, next) => {
+          calls.push(name);
+          for (let i = 0; i < times; i++) {
+            await next();
+          }
+          calls.push(`/${name}`);
+        };
+      const inner = defineHandler(trace('inner'), () => {
+        calls.push('handler');
+        return { ok: true };
+      });
+      await answer(defineHandler(trace('outer', 2), inner as never));
+      const once = ['inner', 'handler', '/inner'];
+      expect(calls).toEqual(['outer', ...once, ...once, '/outer']);
+    });
+
+    it("keeps a returned Response's headers over ones set on c in a composed handler", async () => {
+      const response = await answer(
+        defineHandler(
+          async (_c, next) => next(),
+          (c) => {
+            c.header('X-A', 'context');
+            return new Response('ok', { headers: { 'X-A': 'response' } });
+          },
+        ),
+      );
+      expect(response.headers.get('x-a')).toBe('response');
+    });
+
+    it('leaves the response of a handler that a validated handler calls before it returns null', async () => {
+      const called = defineHandler(
+        async (_c, next) => next(),
+        () => ({ called: true }),
+      );
+      const response = await answer(
+        defineHandler.withValidator({})(async (c) => {
+          await called(c);
+          return null;
+        }),
+        async (_c, next) => next(),
+      );
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({ called: true });
+    });
+
     it('answers 500 for a value that JSON cannot represent', async () => {
       const log = vi.spyOn(console, 'error').mockImplementation(() => {});
       try {
