@@ -940,10 +940,14 @@ async function routeResponse(c: Context, value: unknown): Promise<Response> {
  * Calls a route's handler. A handler with middleware or a validator converts its value without
  * `c`, so its parts run here, one level at a time. A wrapper around one, such as a Proxy, is called.
  */
-async function answerRoute(c: CloudContext, handler: HandlerLeaf): Promise<Response> {
+async function answerRoute(
+  c: CloudContext,
+  handler: HandlerLeaf,
+  self?: unknown,
+): Promise<Response> {
   const own = getHandlerComposition(handler)?.own;
   if (!own || own.handler !== handler) {
-    return routeResponse(c, await handler(c));
+    return routeResponse(c, await handler.call(self, c));
   }
   const next = () => answerRoute(c, own.leaf);
   return own.middlewares.length > 0 ? executeComposedHandler(c, own.middlewares, next) : next();
@@ -959,7 +963,8 @@ export function createHttpRouteHandler(
     // handler's response, so it isn't the handler's own. Reading `c.res` here
     // would create Hono's response early and let middleware headers win.
     const inherited = c.newResponse(null).headers.has('cache-control');
-    const response = await answerRoute(c as CloudContext, (await load())[method]);
+    const routes = await load();
+    const response = await answerRoute(c as CloudContext, routes[method], routes);
     return markRouteResponse(c, response, inherited);
   });
 }

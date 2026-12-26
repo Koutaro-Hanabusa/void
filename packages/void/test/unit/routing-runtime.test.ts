@@ -88,6 +88,23 @@ describe('typed HTTP execution', () => {
     await expect(response.text()).resolves.toBe('ok');
   });
 
+  it('calls a handler on its route module', async () => {
+    const app = new Hono();
+    const routes = {
+      GET: () => ({ ok: true }),
+      POST(this: { GET: () => unknown }) {
+        return this.GET();
+      },
+    };
+    app.post(
+      '/self',
+      createHttpRouteHandler(async () => routes, 'POST'),
+    );
+    const response = await app.request('/self', { method: 'POST' });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ ok: true });
+  });
+
   it('calls a wrapper around an exported composed handler', async () => {
     const app = new Hono();
     const composed = defineHandler(
