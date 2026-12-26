@@ -430,6 +430,37 @@ describe('typed HTTP execution', () => {
       expect(response.status).toBe(401);
     });
 
+    it.each([
+      ['a value', () => ({ ok: true })],
+      ['a Response', (c: CloudContext) => c.json({ ok: true })],
+    ])('answers with %s when middleware does not await next()', async (_name, handler) => {
+      const response = await answer(
+        defineHandler(
+          ((_c: CloudContext, next: () => Promise<void>) => {
+            void next();
+          }) as never,
+          handler as () => unknown,
+        ),
+      );
+      expect(response.headers.get('content-type')).toBe('application/json');
+      await expect(response.json()).resolves.toEqual({ ok: true });
+    });
+
+    it('answers 500 for a value that JSON cannot represent', async () => {
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        expect((await answer(() => () => {})).status).toBe(500);
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    it('serializes a value once', async () => {
+      const toJSON = vi.fn(() => ({ ok: true }));
+      await answer(() => ({ toJSON }));
+      expect(toJSON).toHaveBeenCalledTimes(1);
+    });
+
     it('leaves the answer of middleware that does not call next()', async () => {
       const response = await answer(defineHandler(async (c) => c.text('no', 401), maintenance));
       expect(response.status).toBe(401);

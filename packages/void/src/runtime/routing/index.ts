@@ -36,7 +36,6 @@ import { executeComposedHandler, getHandlerComposition } from '../handler/compos
 import type { HandlerLeaf } from '../handler/composition.ts';
 import { VoidAssetRewriteError } from '../handler/index.ts';
 import type { CloudContext } from '../handler/index.ts';
-import { convertReturnValue } from '../handler/response.ts';
 import { getRequestScope, openRequest } from '../request-scope.ts';
 import { ASSET_EXTENSIONS } from './assets.ts';
 import { markRouteResponse, markRuleCachePolicy } from './cache-policy-source.ts';
@@ -921,8 +920,11 @@ export function markNoMatch(request: Request, response: Response): Response {
   });
 }
 
-/** Answers a route with a returned value, and the status and headers on `c` as `c.json()` does. */
-async function routeResponse(c: Context, value: unknown): Promise<Response> {
+/**
+ * Answers a route with a returned value, and the status and headers on `c` as `c.json()` does.
+ * Not async, because middleware that doesn't await `next()` would then find no response yet.
+ */
+function routeResponse(c: Context, value: unknown): Response {
   if (value instanceof Response) {
     return value;
   }
@@ -931,30 +933,38 @@ async function routeResponse(c: Context, value: unknown): Promise<Response> {
     empty.headers.delete('Content-Type');
     return empty;
   }
-  const converted = convertReturnValue(value);
-  // Bytes, because a server can't tell the Content-Length of a stream.
-  return c.newResponse(await converted.arrayBuffer(), { headers: converted.headers });
+  if (typeof value === 'string') {
+    return c.newResponse(value, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+  }
+  const json = JSON.stringify(value);
+  if (json === undefined) {
+    // Hono 4's c.json() would answer with an empty body.
+    throw new TypeError('Value is not JSON serializable');
+  }
+  return c.newResponse(json, { headers: { 'Content-Type': 'application/json' } });
 }
 
 /**
  * Calls a route's handler. A handler with middleware or a validator converts its value without
  * `c`, so its parts run here, one level at a time. A wrapper around one, such as a Proxy, is called.
  */
-async function answerRoute(
-  c: CloudContext,
-  handler: HandlerLeaf,
-  self?: unknown,
-): Promise<Response> {
+// oxlint-disable-next-line quality/no-unknown-returns -- App handlers can return arbitrary values for routeResponse to normalize.
+function callRouteHandler(c: CloudContext, handler: HandlerLeaf, self?: unknown): unknown {
   const own = getHandlerComposition(handler)?.own;
   if (!own || own.handler !== handler) {
-    return routeResponse(c, await handler.call(self, c));
+    return handler.call(self, c);
   }
-  const next = () => answerRoute(c, own.leaf);
-  return own.middlewares.length > 0 ? executeComposedHandler(c, own.middlewares, next) : next();
+  // Middleware that doesn't await `next()` answers only if the handler is done by then, so each
+  // case waits as often as calling the handler does.
+  const answer = async () => routeResponse(c, await callRouteHandler(c, own.leaf));
+  if (own.middlewares.length > 0) {
+    return (async () => executeComposedHandler(c, own.middlewares, answer))();
+  }
+  return getHandlerComposition(own.leaf) ? callRouteHandler(c, own.leaf) : answer();
 }
 
 export function createHttpRouteHandler(
-  // oxlint-disable-next-line quality/no-unknown-returns -- App handlers can return arbitrary values for convertReturnValue to normalize.
+  // oxlint-disable-next-line quality/no-unknown-returns -- App handlers can return arbitrary values for routeResponse to normalize.
   load: () => Promise<Record<string, (c: CloudContext) => unknown>>,
   method: string,
 ): (c: Context) => Promise<Response> {
@@ -964,7 +974,10 @@ export function createHttpRouteHandler(
     // would create Hono's response early and let middleware headers win.
     const inherited = c.newResponse(null).headers.has('cache-control');
     const routes = await load();
-    const response = await answerRoute(c as CloudContext, routes[method], routes);
+    const response = routeResponse(
+      c,
+      await callRouteHandler(c as CloudContext, routes[method], routes),
+    );
     return markRouteResponse(c, response, inherited);
   });
 }
