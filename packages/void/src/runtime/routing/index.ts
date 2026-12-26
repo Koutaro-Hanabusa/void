@@ -32,6 +32,8 @@ import {
   requestSessionCookies,
   withSessionCookie,
 } from '../auth/response.ts';
+import { executeComposedHandler, getHandlerComposition } from '../handler/composition.ts';
+import type { HandlerLeaf } from '../handler/composition.ts';
 import { VoidAssetRewriteError } from '../handler/index.ts';
 import type { CloudContext } from '../handler/index.ts';
 import { convertReturnValue } from '../handler/response.ts';
@@ -919,6 +921,34 @@ export function markNoMatch(request: Request, response: Response): Response {
   });
 }
 
+/** Answers a route with a returned value, and the status and headers on `c` as `c.json()` does. */
+async function routeResponse(c: Context, value: unknown): Promise<Response> {
+  if (value instanceof Response) {
+    return value;
+  }
+  if (value === null || value === undefined) {
+    const empty = c.newResponse(null, 204);
+    empty.headers.delete('Content-Type');
+    return empty;
+  }
+  const converted = convertReturnValue(value);
+  // Bytes, because a server can't tell the Content-Length of a stream.
+  return c.newResponse(await converted.arrayBuffer(), { headers: converted.headers });
+}
+
+/**
+ * Calls a route's handler. A handler with middleware or a validator converts its value without
+ * `c`, so its parts run here, one level at a time. A wrapper around one, such as a Proxy, is called.
+ */
+async function answerRoute(c: CloudContext, handler: HandlerLeaf): Promise<Response> {
+  const own = getHandlerComposition(handler)?.own;
+  if (!own || own.handler !== handler) {
+    return routeResponse(c, await handler(c));
+  }
+  const next = () => answerRoute(c, own.leaf);
+  return own.middlewares.length > 0 ? executeComposedHandler(c, own.middlewares, next) : next();
+}
+
 export function createHttpRouteHandler(
   // oxlint-disable-next-line quality/no-unknown-returns -- App handlers can return arbitrary values for convertReturnValue to normalize.
   load: () => Promise<Record<string, (c: CloudContext) => unknown>>,
@@ -929,7 +959,7 @@ export function createHttpRouteHandler(
     // handler's response, so it isn't the handler's own. Reading `c.res` here
     // would create Hono's response early and let middleware headers win.
     const inherited = c.newResponse(null).headers.has('cache-control');
-    const response = convertReturnValue(await (await load())[method](c as CloudContext));
+    const response = await answerRoute(c as CloudContext, (await load())[method]);
     return markRouteResponse(c, response, inherited);
   });
 }
