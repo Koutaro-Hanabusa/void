@@ -113,6 +113,25 @@ export function markRouteHandler<T extends RouteHandler>(
   return handler;
 }
 
+/**
+ * Marks a route handler that runs an app's loader, action or route function. A handler with
+ * middleware that was called as a function leaves its response on `c`, and Hono sends that one
+ * instead of the response returned here. Once its body is read it can't be sent, so the
+ * returned response takes its place.
+ */
+export function markAppRouteHandler(
+  handler: (c: Context) => Promise<Response>,
+): (c: Context) => Promise<Response> {
+  return markRouteHandler(async (c: Context) => {
+    const response = await handler(c);
+    if (c.finalized && c.res.bodyUsed && !response.bodyUsed) {
+      c.res = response;
+      return c.res;
+    }
+    return response;
+  });
+}
+
 function isRouteHandler(handler: RouteHandler, c: Context): boolean {
   const matches = routeHandlers.get(handler);
   return matches === true || matches?.(c) === true;
@@ -244,7 +263,7 @@ function exposedPageQuery(mod: PageModule) {
 }
 
 export function createPageGetHandler(options: PageRouteOptions): (c: Context) => Promise<Response> {
-  const handler = markRouteHandler(async (context: Context) => {
+  const handler = markAppRouteHandler(async (context: Context) => {
     if (!preparePageRequest(context, options)) {
       return context.notFound();
     }
@@ -309,7 +328,7 @@ export function createStaticNotFound(
 export function createPageMutationHandler(
   options: PageRouteOptions,
 ): (c: Context) => Promise<Response> {
-  const mutationHandler = async (context: Context) => {
+  const mutationHandler = markAppRouteHandler(async (context: Context) => {
     if (!preparePageRequest(context, options)) {
       return context.notFound();
     }
@@ -344,12 +363,12 @@ export function createPageMutationHandler(
       options.headConfig ?? undefined,
       { ...withBoundaryHeads(options), ...exposedPageQuery(mod) },
     );
-  };
+  });
   if (options.namedActions) {
     namedActionHandlers.add(mutationHandler);
   }
   pageHandlers.set(mutationHandler, options);
-  return markRouteHandler(mutationHandler);
+  return mutationHandler;
 }
 
 const isApiPath = (path: string) => path === '/api' || path.startsWith('/api/');
